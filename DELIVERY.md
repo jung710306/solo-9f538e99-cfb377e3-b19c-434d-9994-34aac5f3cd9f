@@ -1,75 +1,74 @@
 # 交付说明（DELIVERY）
 
-任务：为旋盖机超扭矩复检问题交付一个单时钟可综合 Verilog 匹配模块，并用 Docker Compose + FastAPI 暴露 Icarus Verilog 实测接口，Yosys 确认综合无锁存器；交付前核对改动、试跑回绕与复位。
+任务（第二阶段，本次）：旋盖机已能报出超扭矩瓶号（`torque_tracker`，第一阶段已交付），出料口还需把那只瓶送去复检——**新增单时钟 Verilog 剔除控制器 `reject_ctrl`**，综合后无锁存器；新增 `POST /api/reject/simulate` 接收最多 2048 拍的步进请求/到位/告警/复位信号并返回 Icarus 实测的逐拍步进放行、出料及剔除信号；原仿真接口照常可用；仿真服务可通过 Docker Compose 启动。
 
-日期：2026-12-08。分支：`main`（仓库初始提交为空树，全部内容为本次新增，**尚未 git commit**——按约定仅在用户要求时提交）。
+日期：2026-12-09。分支：`main`（**尚未 git commit**——按约定仅在用户要求时提交）。
 
-## 一、已实现（交付物清单）
+## 一、本次新增（交付物清单）
 
-### RTL（核心需求）
-- `rtl/torque_tracker.v`（303 行，Verilog-2005 风格，Icarus `-g2012` 与 Yosys 均通过）：
-  - 单时钟 `clk`、同步高有效 `rst`；每拍接收 8 位 `tick`。
-  - 两路输入：`pos_valid/pos_tick/pos_bottle`（到位+瓶号）、`alm_valid/alm_tick`（告警），均带**发生拍**；每通道每拍至多一条。
-  - 报告输出 `rep_valid/rep_tick/rep_bottle/rep_has`（寄存输出，每拍至多一条，按告警发生顺序），另有 `alm_overflow` 粘滞状态。
-  - 8 位拍号跨 255→0 的 16 位扩展时间与纪元校正；同拍归新瓶（`ext <= T` 取最大 ext）；无到位时 `rep_has=0`。
-  - 0～3 拍送达延迟的正确性靠 `now >= T+3` 完备期限保证，保序前缀 tip 作快路径；关键最坏路径实测 4 拍。
-  - 同步复位清空告警表、到位历史环、归属 tip、输出与溢出标志。
-  - 小队列：告警表 16 槽、到位历史环 8 槽（题设契约下待报量上界约 5）。
+### RTL
+- `rtl/reject_ctrl.v`（约 300 行，Verilog-2005 风格，Icarus `-g2012` 与 Yosys 均通过）：
+  - 单时钟 `clk`、同步高有效 `rst`；每拍接收 8 位 `tick`（与 `torque_tracker` 相同的 16 位扩展拍号纪元方案）。
+  - 8 级移位寄存器转盘：仅 `step_grant` 拍前移一格；新槽在 grant 拍入 `slot[0]`，走满 8 格（grant g → g+8）那拍从 `slot[7]` 出料。
+  - 沿用 `pos_valid/pos_tick/pos_bottle`、`alm_valid/alm_tick` 输入，两路均可迟到 0～3 拍；每瓶只在入盘当拍及随后 3 拍内可告警，归属规则照旧（最晚入盘 ≤ 告警发生拍，同拍归新瓶）。
+  - 延迟归属：告警在其发生拍 T+3（完备期限）归属到「入盘拍 ≤ T 的最晚**有瓶**槽」；恰在期限拍送达的告警走组合旁路当拍归属。坏瓶标志最迟入盘+7 拍就绪，早于出料（入盘+8 拍）。
+  - 逐槽粘滞坏瓶标志：同号两只在途瓶只剔除被告警命中的那只；同一只瓶只在出料拍触发气阀一次。
+  - 气阀冷却 `valve_ready = now ≥ last_trigger + 3`：两次触发至少相隔 3 拍；良瓶/空格当拍获准（Mealy 同拍输出）；坏瓶等气阀，持续请求最多等 2 拍（由 3 拍间隔直接推出）。
+  - 同步复位清空转盘 8 槽、待归属告警队列、气阀冷却与全部输出；复位窗口内到达的记录不接收。
+  - `pend_overflow` 粘滞状态（合规激励下恒 0）。
 
 ### 仿真与独立核对
-- `sim/tb_torque_tracker.v`（197 行）：数据驱动测试台，`$readmemh` 读向量、negedge 无竞争驱动、posedge 逐拍写 trace（13 个信号字段 + overflow）、可选 VCD；支持 `+VEC/+TRACE/+VCD/+N` plusargs。
-- `app/scenarios.py`（516 行，纯标准库）：5 个确定性场景 + 向量打包 + **独立参考归因模型**（按复位 epoch、精确整数行坐标、同拍 tie→新瓶）：
-  1. `wrap_tie_late3`（280 行）——**题目规定样例**：行 255 送拍 255 告警；行 258（tick=2）送同拍瓶 `0xA5`（晚 3 拍）；行 259 送 wrap 后拍 0 瓶 `0x03`；另含拍 248/260/262/265 配对。
-  2. `continuous_fullrate`（130 行）——两路满速率零延迟 81 对。
-  3. `delayed_streams`（190 行）——71 到位（隔拍）+141 告警（每拍），LCG 确定性 0–3 拍保序延迟。
-  4. `reset_discard`（100 行）——行 34–37 同步复位；拍 32 待报告警与行 35 落在复位窗口的瓶号被丢弃；复位后拍 50 告警无归属；拍 60 新瓶 `0x88`、拍 62 归 `0x88`。
-  5. `continuous_delayed`（170 行）——两路同时满速率 101 拍 + 各自独立 0–3 拍延迟/跨通道偏斜。
-- `sim/gen_scenarios.py`、`sim/check_traces.py`：生成 `.mem/expected.json` 与 trace 核对（退出码语义）。
+- `sim/tb_reject_ctrl.v`：数据驱动测试台，40 位向量（rst/tick/step_req/pos/alm），`+VEC/+TRACE/+VCD/+N` plusargs；Mealy 输出同拍观测（trace 第 p 行 = 第 p 拍决策）。
+- `app/reject_model.py`：**逐拍参考模型**（可执行规格，与 RTL 同构的独立实现）：next-state 三段式（移位 → 到位填号 → 告警归属）+ 寄存状态 + Mealy 输出。
+- `app/reject_scenarios.py`：9 个内置场景（生成时模型在环，保证入盘皆落在真实 grant 拍、告警皆落在窗口内；`predict_grant` 自校验）+ 激励契约校验器（延迟 0–3、发生拍严格递增、不早于第 0 拍）。
+- `app/reject_runner.py`：Icarus 编译/运行、trace 解析、**逐拍比对参考模型** + 规格属性检查（气阀间隔 ≥3、坏瓶等待 ≤2、良瓶/空格当拍获准、入盘 8 格出料、同瓶只剔一次、未告警零误剔、复位静默、无溢出）。
+- `sim/gen_reject_scenarios.py`、`sim/check_reject_traces.py`：shell 流程生成与核对。
+- `app/reject_cli.py`：命令行入口。
 
 ### 服务与综合
-- `app/main.py`：FastAPI 应用，`/docs`（Swagger）、`/` 导航、`/api/health`、`/api/scenarios`、`POST|GET /api/simulate`（可选 `{"scenarios":[...]}`）、`POST|GET /api/synth`、`GET /api/wave/{sid}`（VCD 下载）。
-- `app/sim_runner.py`：真实调用 `iverilog` 编译、`vvp` 逐场景运行，解析逐拍 trace，按参考模型产出 29→35 项检查与每条告警延迟；返回完整逐拍信号。
-- `app/synth_runner.py`：生成绝对路径 Yosys 脚本、运行 `synth/check/stat/write_json`，统计单元、判定 latch。
-- `app/sim_cli.py`、`app/synth_cli.py`：无 Web 的命令行入口。
-- `synth/torque_tracker.ys`：规范综合脚本。
-- `scripts/run_sim.sh`、`scripts/run_synth.sh`、`scripts/verify_all.sh`、`scripts/check_latch.py`：可复现命令行流程（支持 `IVERILOG/VVP/YOSYS/PYTHON` 覆盖）。
-- 容器化：`Dockerfile`（`python:3.12-slim-bookworm` + `apt iverilog yosys` + `requirements.txt`）、`docker-compose.yml`（8000 端口、健康检查、`sim/build` 与 `synth/build` bind mount）、`.dockerignore`、`.gitignore`、`requirements.txt`。
-- 文档：`README.md`（用法/协议/结果/设计）、本文件。
+- `app/main.py`：新增 `POST /api/reject/simulate`（自定义 ≤2048 拍 / 指定场景 / 留空跑 demo）、`GET /api/reject/simulate`、`GET /api/reject/scenarios`、`POST|GET /api/reject/synth`、`GET /api/reject/wave/{sid}`；原 `/api/simulate`、`/api/synth`、`/api/scenarios`、`/api/wave/{sid}` 未改动。
+- `app/synth_runner.py`：泛化为按模块综合（`run_synthesis` 行为不变，新增 `run_reject_synthesis`）。
+- `synth/reject_ctrl.ys`：剔除控制器 Yosys 脚本。
+- `scripts/run_sim.sh`（两个模块仿真）、`scripts/run_synth.sh`（两个模块综合）、`scripts/check_latch.py`（两个网表判定）、`scripts/verify_all.sh`（不变，一键）。
+- `Dockerfile`/`docker-compose.yml`/`requirements.txt` **无需改动**（均按目录复制，新文件自动纳入；同一服务暴露全部新旧接口）。
 
 ## 二、已验证（本沙箱真实执行，非推断）
 
-工具：沙箱无 root/无 Docker，通过 micromamba 在 `/home/node/tools/eda` 安装 **Icarus Verilog 13.0** 与 **Yosys 0.71**；用 uv 建 venv 安装 FastAPI 0.165 / uvicorn 0.56。此外，为预演 Docker 镜像内的工具版本，又从 `deb.debian.org` 下载 bookworm 官方 `.deb` 解包到用户目录实测：**Icarus Verilog 11.0-1.1+b1**（`iverilog_11.0-1.1+b1_amd64.deb`）与 **Yosys 0.23-6**（含 `berkeley-abc`）——最终版 TB/RTL 在 Icarus 11 下编译 rc=0，5 场景 333 条报告全部核对通过（延迟分布与 Icarus 13 完全一致）；Yosys 0.23 运行 `synth/torque_tracker.ys` rc=0，JSON 网表同样为 527 个触发器单元、**0 latch**。`docker-compose.yml` 另用 Docker Compose v2.32.4 二进制执行 `config --quiet` 校验通过（`COMPOSE CONFIG VALID`）。
+工具：沙箱无 root/无 Docker， micromamba 安装于 `/home/node/tools/eda`（**Icarus Verilog 13.0**、**Yosys 0.71**）与 `/home/node/tools/py`（Python 3.12 + FastAPI 0.165 + uvicorn 0.55）。
 
-1. **RTL 编译**：`iverilog -g2012 -Wall rtl/torque_tracker.v sim/tb_torque_tracker.v` rc=0（仅数组 `@*` 敏感列表提示，无错误）。
-2. **回绕样例实测**（`wrap_tie_late3/traces/wrap_tie_late3.txt`）：
-   - `C 255 ... alm_valid=1 alm_tick=255`（告警先到）；
-   - `C 258 tick=2 pos_valid=1 pos_tick=255 pos_bottle=165(0xA5)`（同拍瓶晚 3 拍）；
-   - `C 259 ... rep_valid=1 rep_tick=255 rep_bottle=165 rep_has=1` → `latency_cycles=4`，定点检查 `row=259/lat=4/bottle=0xA5` 通过；
-   - 拍 0 告警正确归 `0x03`（row260，lat4），未错配给旧瓶 `0x11` 或 wrap 后瓶。
-3. **复位试跑**：`reset_discard` 4 条应报全部正确（拍 20→0x10 lat1；拍 50→无归属 `has=0` lat4；拍 60→0x88 lat1；拍 62→0x88 lat4）；被复位丢弃的拍 32 告警**无任何报告**；`alm_overflow` 全行为 0。
-4. **全量仿真核对**：`bash scripts/verify_all.sh` 与 HTTP `POST /api/simulate` 均得到 **5 场景 / 333 条报告 / 35 项检查全部通过 / `summary.all_pass=true` / `max_latency_cycles=4`**；各场景延迟直方图：wrap `{1:2,3:1,4:3}`、fullrate `{1:81}`、delayed `{4:141}`、reset `{1:2,4:2}`、fullrate-delayed `{4:101}`。无漏报/重报/错配。
-5. **Yosys 综合与锁存器**：`yosys -s synth/torque_tracker.ys` rc=0，`check` 通过；JSON 网表单元统计含 527 个触发器类单元（`$_DFF_P_`×8、`$_SDFF_PP0_`×34、`$_SDFFE_PP0P_`×293、`$_SDFFCE_PN0P_`×192），**`LATCH` 单元 0 个**；`scripts/check_latch.py` 与 `POST /api/synth` 均返回 `latch_free=true`。
-6. **FastAPI 实测**：uvicorn 起在 127.0.0.1:8000；`GET /docs` 与 `/openapi.json` 返回 200（6 个路径）；`GET /api/health` 返回工具版本；`POST /api/simulate`（空 body 与 `{}` 均测）返回完整逐拍 JSON（约 170KB）；`POST /api/synth` 返回综合结论；`GET /api/wave/wrap_tie_late3` 下载到有效 Icarus VCD（52KB，含 `$date/$version Icarus Verilog`）；非法 sid 返回结构化错误。
-7. **Compose 文件**：用 PyYAML 解析 `docker-compose.yml` 通过；所用 `iverilog`/`yosys` 包已在 `packages.debian.org/bookworm` 核对存在；Dockerfile 指令按官方 Python 镜像常规写法审查。
+1. **RTL 编译**：`iverilog -g2012 -Wall rtl/reject_ctrl.v sim/tb_reject_ctrl.v` rc=0（仅数组 `@*` 敏感列表提示，与原有模块同类，无错误）。
+2. **全量仿真核对**：`bash scripts/verify_all.sh` 实测——
+   - `torque_tracker`：5 场景、**333 条报告、35 项检查全过**、最大延迟 4（与原交付一致，回归无损）；
+   - `reject_ctrl`：9 场景（demo/good_flow/valve_spacing/same_number/late_records/wrap_reset/stall_hold/fuzz_a/fuzz_b，共 1438 拍）、**132 项检查全过**：参考模型逐拍一致（6 路输出 × 全部周期）、气阀最小间隔实测 = 3、坏瓶最长停 2 拍、良瓶/空格零等待、出料全部满足入盘 8 格、被告警瓶各剔一次、未告警瓶零误剔、复位拍无任何输出、`pend_overflow` 全程 0。
+   - 定点实测：`valve_spacing` 剔除于 12/15/18/21（每次恰停 2 拍、间隔恰 3）；`same_number` 8 只 0x77 瓶仅第 6、9 拍入盘者于 14、17 拍被剔；`wrap_reset` 复位清除在途坏瓶（195 号瓶不出料不剔除），复位后 212 拍恢复出料；`late_records` 窗口末拍（入盘+3）告警且晚 3 拍送达仍正确归属（28 拍剔除），空槽归属正确（51 拍告警归 49 号瓶、57 拍剔除）。
+   - 另做 **40 个种子 × 400 拍随机对拍**（随机请求间隙/空槽/告警/0–3 拍延迟/中途复位）：DUT 与参考模型逐拍全部一致，气阀间隔全部 ≥3、坏瓶停顿全部 ≤2。
+3. **Yosys 综合与锁存器**：`yosys -s synth/reject_ctrl.ys` rc=0、`check` 通过；网表 318 个触发器单元（`$_SDFF_PP0_`×227、`$_SDFFE_PP0P_`×91）+ 组合门，**latch 单元 0 个**；`scripts/check_latch.py` 对两个网表均判 `LATCH CHECK: PASS`。
+4. **FastAPI 实测**（uvicorn @127.0.0.1:8000）：
+   - `POST /api/reject/simulate` 空 body → 跑 demo，200，`all_pass=true`，剔除行 18/32/44/47；
+   - 自定义 14 拍激励（第 4 拍入盘 0x42 并告警）→ 实测第 12 拍 `rej_valid=1, rej_bottle=0x42`；
+   - 自定义 **2048 拍**满负载激励 → 200，`all_pass=true`（2044 次 grant、185 次剔除、气阀间隔合规）；**2049 拍 → 422**；
+   - 契约违反（延迟 >3、发生拍不递增）→ 422 并返回违规明细；未知场景 → 404；
+   - `GET /api/reject/simulate`（demo）、`GET /api/reject/scenarios`（9 场景）、`POST|GET /api/reject/synth`（`latch_free=true`）、`GET /api/reject/wave/demo`（下载到有效 Icarus VCD）；
+   - 原接口回归：`POST /api/simulate`（333 报告、`max_latency_cycles=4`）、`POST /api/synth`（`latch_free=true`）、`GET /api/scenarios`、`GET /docs`（200，11 个路径）。
+5. **CLI**：`python3 -m app.reject_cli`（9 场景 132 检查全过）、`python3 -m app.sim_cli`、`python3 -m app.synth_cli` 均实测通过。
 
 ## 三、待补 / 环境限制（如实说明）
 
-1. **Docker Compose 未在本沙箱实际 `up`**：本环境本身是容器（`/.dockerenv` 存在），但用户 `node` 无 sudo、无 `docker`/`docker-compose` 守护进程、无 `/var/run/docker.sock`；下载到的 Compose v2 二进制只能做 `config` 校验，无法构建/运行镜像（无 dockerd）。因此 **`docker compose up --build` 留给有 Docker 的环境执行**，预期命令：
+1. **Docker Compose 未在本沙箱实际 `up`**：本环境无 docker 守护进程/CLI。`docker-compose.yml` 与 `Dockerfile` 未改动（第一阶段已用 Compose v2 二进制 `config` 校验通过、并按 bookworm 官方 deb 预演过镜像内 Icarus 11 / Yosys 0.23 跑通全部仿真综合）；新文件均在 `Dockerfile` 已 `COPY` 的目录内，镜像内容自动包含。在有 Docker 的环境执行：
    ```bash
    docker compose up --build        # 然后访问 http://localhost:8000/docs
    ```
-   已做的等价预验证：Compose 文件经真实 Compose 解析器校验；Dockerfile 安装的 Icarus 11 / Yosys 0.23 用同一批 bookworm 官方 deb 在用户目录解包跑通了全部仿真与综合；FastAPI 应用用同版本依赖栈（FastAPI 0.165）以 `python -m uvicorn app.main:app` 实测全部 HTTP 端点。若构建中 Debian/pip 源在评估网络下较慢，可在 `Dockerfile` 中加镜像源；应用本身不依赖任何外部服务。
-2. **未做 git 提交/推送**：用户未要求提交；所有改动在工作区（`git status` 可见新增 `rtl/ sim/ app/ scripts/ synth/` 与 Docker/文档文件）。需要时可按规范提交（提交信息会带 Co-Authored-By 行）。
-3. **未接真实硬件/真实瓶号协议**：瓶号为 8 位测试值，场景为题目契约下的确定性激励；模块接口可直接对接现有 PLC/上位机的 valid/拍号流，若实际系统的拍号不是每拍 +1（例如使能式节拍），需要在 TB/接口侧确认 `tick` 语义；RTL 的时间排序实际以内部周期与事件携带拍号的映射为准，当前按题述「每拍当前 8 位拍号、255→0」建模。
-4. **队列深度为固定参数**：`ALM_DEPTH=16/POS_DEPTH=8` 依据题设「每通道每拍≤1 条、延迟≤3、回报≤4」的上界设计（待报量上界约 5、到位历史保留需求 ≤4），并提供 `alm_overflow` 粘滞标志；若未来放宽速率/延迟契约，应加大参数并在 `sim` 中补溢出场景。
-5. **可选增强（非题设必需）**：API 目前运行内置 5 场景；已预留 `scenarios` 选择参数，后续可加 `POST /api/simulate/custom` 接收自定义事件表（`app/scenarios.py` 的 `RowBuilder` 已支持）；可加 GTKWave 静态截图或 CI workflow（`scripts/verify_all.sh` 已可直接作为 CI 步骤）。
+2. **未做 git 提交/推送**：用户未要求提交；所有改动在工作区。需要时可按规范提交（提交信息会带 Co-Authored-By 行）。
+3. **激励契约由服务端校验**：`POST /api/reject/simulate` 对自定义激励先校验（≤2048 拍、发生拍延迟 0–3、每路发生拍严格递增），违反返回 422；契约内但语义异常的记录（无槽可配的到位、无瓶可归的告警、复位窗口内到达）不报错，在响应 `warnings` 中逐条列出，DUT 与参考模型行为一致（忽略）。
+4. **拍号语义**：`tick` 沿用匹配模块约定（每拍 +1、255→0，测试向量行号 & 0xFF）；若实际产线的节拍不是自由运行计数，需在接口侧确认 `tick` 语义（模块内部排序实际以扩展拍号为准）。
+5. **参数固定**：`SLOTS=8`（题设「走满 8 格」）、`PQ_DEPTH=4`（合规激励下待归属告警最多 3 条，已证）；`pend_overflow` 供契约外激励诊断。
 
 ## 四、评审快速入口
 
 ```bash
 cd /workspace
-bash scripts/verify_all.sh          # 仿真 333 报告全对 + 综合无锁存
-python3 -m app.sim_cli             # 同上逻辑的 JSON 摘要
+bash scripts/verify_all.sh            # 两个模块：仿真全过 + 综合无锁存
+python3 -m app.reject_cli             # 剔除控制器 9 场景 JSON 摘要
 python3 -m uvicorn app.main:app --port 8000   # 然后浏览器开 /docs
-docker compose up --build           # 有 Docker 的环境：等价容器化服务
+docker compose up --build             # 有 Docker 的环境：等价容器化服务
 ```

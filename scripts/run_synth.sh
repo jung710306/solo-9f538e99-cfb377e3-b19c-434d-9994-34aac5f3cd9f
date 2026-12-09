@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Synthesize torque_tracker with Yosys and verify the netlist has no latches.
+# Synthesize torque_tracker and reject_ctrl with Yosys and verify the
+# netlists contain no latch cells.
 #
 # Environment overrides:
 #   YOSYS  yosys binary (default: yosys on PATH)
@@ -17,7 +18,10 @@ mkdir -p synth/build
 echo "==> yosys synth -top torque_tracker"
 "$YOSYS" -s synth/torque_tracker.ys 2>&1 | tee synth/build/yosys_cli.log
 
-echo "==> latch / cell check on written JSON netlist"
+echo "==> yosys synth -top reject_ctrl"
+"$YOSYS" -s synth/reject_ctrl.ys 2>&1 | tee -a synth/build/yosys_cli.log
+
+echo "==> latch / cell check on written JSON netlists"
 "$PY" -I scripts/check_latch.py
 
 echo "run_synth.sh: ALL DONE"

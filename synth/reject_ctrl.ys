@@ -1,0 +1,10 @@
+# Yosys synthesis script for reject_ctrl (run from repository root):
+#   yosys -s synth/reject_ctrl.ys
+# The FastAPI /api/reject/synth endpoint generates an equivalent script with
+# absolute paths under synth/build/.
+read_verilog -defer rtl/reject_ctrl.v
+synth -top reject_ctrl
+check
+stat
+write_verilog -noexpr synth/build/reject_ctrl_synth.v
+write_json synth/build/reject_ctrl_stat.json
