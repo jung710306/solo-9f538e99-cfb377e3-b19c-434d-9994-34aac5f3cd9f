@@ -1,0 +1,11 @@
+.git
+.gitignore
+**__pycache__/
+*.pyc
+*.pyo
+sim/build/
+synth/build/
+*.vcd
+/tmp/
+*.log
+.DS_Store

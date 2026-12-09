@@ -1,0 +1,13 @@
+# Generated simulation / synthesis artifacts
+sim/build/
+synth/build/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editor / OS
+.DS_Store
+*.swp

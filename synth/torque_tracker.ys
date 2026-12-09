@@ -1,0 +1,10 @@
+# Yosys synthesis script for torque_tracker (run from repository root):
+#   yosys -s synth/torque_tracker.ys
+# The FastAPI /api/synth endpoint generates an equivalent script with
+# absolute paths under synth/build/.
+read_verilog -defer rtl/torque_tracker.v
+synth -top torque_tracker
+check
+stat
+write_verilog -noexpr synth/build/torque_tracker_synth.v
+write_json synth/build/torque_tracker_stat.json

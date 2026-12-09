@@ -1,0 +1,31 @@
+# Docker Compose for the torque_tracker verification service.
+#
+#   docker compose up --build
+#   open http://localhost:8000/docs
+#
+# The single service serves the FastAPI docs/API and runs Icarus Verilog and
+# Yosys inside the container.  Generated traces/VCD/synthesis reports are
+# persisted to ./sim/build and ./synth/build on the host.
+services:
+  torque-tracker-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: torque-tracker-api:1.0
+    container_name: torque-tracker-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./sim/build:/app/sim/build
+      - ./synth/build:/app/synth/build
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=5).status == 200 else 1)"
+      interval: 15s
+      timeout: 8s
+      retries: 5
+      start_period: 25s
